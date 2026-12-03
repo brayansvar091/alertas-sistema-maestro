@@ -23,6 +23,9 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Instalar Pillow (para dibujar las tarjetas)
+        run: pip install --quiet pillow
+
       - name: Revisar vacantes
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}

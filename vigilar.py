@@ -1,13 +1,13 @@
 """
-Vigila las vacantes docentes de Sistema Maestro (MEN Colombia) y avisa por Telegram
-cuando aparece una plaza nueva en los departamentos y áreas configurados.
+Radar de vacantes de Sistema Maestro (MEN Colombia) con bot de Telegram.
 
-Solo usa la librería estándar de Python (no hay que instalar nada).
+Cada ejecución (GitHub la lanza cada 15 minutos):
+  1. Lee los comandos que le escribiste al bot (/pausa, /inicia, /estado...).
+  2. Si el radar está activo, busca vacantes y te avisa SOLO si hay plazas nuevas.
 
 Variables de entorno (en GitHub van como "Secrets"):
-  TELEGRAM_TOKEN    token del bot que da @BotFather
-  TELEGRAM_CHAT_ID  tu chat id
-Si no están, el programa solo imprime en pantalla (útil para probar).
+  TELEGRAM_TOKEN, TELEGRAM_CHAT_ID
+Sin ellas, el programa solo imprime en pantalla (modo prueba).
 """
 import hashlib
 import html
@@ -19,7 +19,14 @@ import sys
 import time
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+
+import bot
+
+try:
+    import tarjetas
+except Exception:  # sin Pillow: se envían mensajes de solo texto
+    tarjetas = None
 
 # ----------------------------------------------------------------------------
 # CONFIGURACIÓN: cambia aquí lo que quieras vigilar
@@ -37,19 +44,26 @@ AREAS = {
     # "18": "Ciencias naturales física",
     # "17": "Ciencias naturales química",
 }
-HORA_RESUMEN_DIARIO = 7  # hora de Colombia en que manda el "sigo vigilando"
+HORA_RESUMEN_DIARIO = 7  # hora de Colombia del resumen diario (si está activado)
 # ----------------------------------------------------------------------------
 
+VERSION = 2
 URL = "https://sistemamaestro.mineducacion.gov.co/SistemaMaestro/busquedaVacantes.xhtml"
 ESTADO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "estado.json")
 COLOMBIA = timezone(timedelta(hours=-5))
 GRID = "form-busqueda:tabla-vacantes"
+MESES = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
+         "septiembre", "octubre", "noviembre", "diciembre"]
+BOTON_POSTULAR = bot.boton_enlace("🚀 Abrir Sistema Maestro", URL)
 
 
 class PaginaCambio(Exception):
     """La página respondió algo que no sabemos leer (quizá cambió de diseño)."""
 
 
+# ============================================================================
+# Consulta a Sistema Maestro
+# ============================================================================
 def nuevo_navegador():
     op = urllib.request.build_opener(
         urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
@@ -158,23 +172,263 @@ def buscar(dep, area):
     return total, vacantes
 
 
+def revisar_todo():
+    """Busca en todas las zonas y áreas. Devuelve lista de resultados."""
+    resultados = []
+    for dep, nombre_dep in DEPARTAMENTOS.items():
+        for area, nombre_area in AREAS.items():
+            r = {"dep": dep, "nombre_dep": nombre_dep, "area": area,
+                 "nombre_area": nombre_area, "total": 0, "vacantes": [], "error": None}
+            try:
+                r["total"], r["vacantes"] = buscar(dep, area)
+                print(f"{nombre_dep} · {nombre_area}: {r['total']} vacante(s)")
+            except Exception as e:  # noqa: BLE001
+                r["error"] = str(e)
+                print("ERROR", nombre_dep, nombre_area, e, file=sys.stderr)
+            resultados.append(r)
+            time.sleep(2)
+    return resultados
+
+
+# ============================================================================
+# Textos y tarjetas
+# ============================================================================
+def saludo(ahora):
+    if ahora.hour < 12:
+        return "Buenos días"
+    if ahora.hour < 19:
+        return "Buenas tardes"
+    return "Buenas noches"
+
+
+def emoji_hora(ahora):
+    return "☀️" if ahora.hour < 12 else ("🌤️" if ahora.hour < 19 else "🌙")
+
+
+def fecha_larga(d):
+    return f"{d.day} de {MESES[d.month - 1]}"
+
+
+def hora_corta(ahora):
+    h = ahora.hour % 12 or 12
+    return f"{h}:{ahora.minute:02d} {'a. m.' if ahora.hour < 12 else 'p. m.'}"
+
+
+def marca_tiempo(ahora):
+    return f"{ahora.day} {MESES[ahora.month - 1][:3]}. {ahora.year} · {hora_corta(ahora)}"
+
+
+def esc(t):
+    return html.escape(str(t), quote=False)
+
+
+def dibujar(**kw):
+    if tarjetas is None:
+        return None
+    try:
+        return tarjetas.tarjeta(**kw)
+    except Exception as e:  # noqa: BLE001
+        print("No se pudo dibujar la tarjeta:", e, file=sys.stderr)
+        return None
+
+
+def filas_de_vacante(texto):
+    """Convierte el texto de la vacante en filas (nombre, valor) para la tarjeta."""
+    filas = []
+    for seg in [s.strip() for s in texto.split("|") if s.strip()]:
+        if seg.endswith(":"):
+            filas.append([seg[:-1].strip(), ""])
+        elif filas and filas[-1][1] == "":
+            filas[-1][1] = seg
+        elif ":" in seg and len(seg.split(":", 1)[0]) <= 30:
+            nombre, valor = seg.split(":", 1)
+            filas.append([nombre.strip(), valor.strip()])
+        else:
+            filas.append(["Detalle", seg])
+    return [(n.capitalize(), v) for n, v in filas if v]
+
+
+def zona_texto():
+    return " · ".join(DEPARTAMENTOS.values())
+
+
+def area_texto():
+    return " · ".join(AREAS.values())
+
+
+def estado_texto(estado):
+    p = estado.get("pausa")
+    if not p:
+        return "Activo"
+    return f"En pausa hasta el {fecha_larga(date.fromisoformat(p))}" if p != "indefinida" else "En pausa"
+
+
+def tarjeta_estado(estado, ahora, insignia, color, etiqueta, titulo, extra=()):
+    filas = [("Áreas", area_texto()), *extra,
+             ("Revisión", "Cada 15 minutos" if not estado.get("pausa") else "Detenida"),
+             ("Resumen diario", "Activado" if estado.get("resumen_diario") else "Desactivado")]
+    return dibujar(insignia=insignia, color=color, etiqueta=etiqueta, titulo=titulo,
+                   chips=[(z, "azul") for z in DEPARTAMENTOS.values()],
+                   filas=filas, pie=f"Actualizado el {marca_tiempo(ahora)}")
+
+
+def resumen_conteo(resultados):
+    filas = []
+    for dep, nombre in DEPARTAMENTOS.items():
+        rs = [r for r in resultados if r["dep"] == dep]
+        if any(r["error"] for r in rs):
+            filas.append((nombre, "No se pudo consultar"))
+        else:
+            n = sum(r["total"] for r in rs)
+            filas.append((nombre, f"{n} vacante{'s' if n != 1 else ''}"))
+    return filas
+
+
+AYUDA = (
+    "<b>📖 Cómo usar tu radar</b>\n\n"
+    "📊 <b>/estado</b> — ver si estoy activo o en pausa\n"
+    "🔎 <b>/revisar</b> — revisar vacantes ahora mismo\n"
+    "⏸️ <b>/pausa</b> — pausar hasta que digas\n"
+    "⏸️ <b>/pausa 30/12</b> — pausar y reactivarme solo ese día\n"
+    "▶️ <b>/inicia</b> — reanudar la vigilancia\n"
+    "🔔 <b>/resumen</b> — activar o quitar el resumen de cada mañana\n\n"
+    "<i>⏱️ Reviso cada 15 minutos, así que tus órdenes las atiendo en la siguiente "
+    "revisión (máximo ~15 min). Solo te escribo cuando sale una plaza nueva.</i>"
+)
+
+
+# ============================================================================
+# Comandos del usuario
+# ============================================================================
+def leer_fecha(texto, hoy):
+    texto = texto.lower()
+    m = re.search(r"(\d{1,2})\s*[/\-.]\s*(\d{1,2})(?:\s*[/\-.]\s*(\d{2,4}))?", texto)
+    if m:
+        dia, mes, anio = int(m.group(1)), int(m.group(2)), m.group(3)
+    else:
+        m = re.search(r"(\d{1,2})\s*(?:de\s+)?([a-záéíóú]{3,})", texto)
+        if not m:
+            return None
+        mes = next((i + 1 for i, n in enumerate(MESES) if n.startswith(m.group(2)[:3])), None)
+        if not mes:
+            return None
+        dia, anio = int(m.group(1)), None
+    try:
+        if anio:
+            anio = int(anio)
+            return date(anio + 2000 if anio < 100 else anio, mes, dia)
+        f = date(hoy.year, mes, dia)
+        return f if f > hoy else date(hoy.year + 1, mes, dia)
+    except ValueError:
+        return None
+
+
+def interpretar(texto):
+    t = texto.strip().lower()
+    if t.startswith("/"):
+        cmd = t.split()[0].split("@")[0][1:]
+    else:
+        cmd = t
+    for clave, palabras in {
+        "pausa": ("paus", "deten", "stop"),
+        "inicia": ("inicia", "reanud", "activa", "continua", "continúa"),
+        "estado": ("estado", "status"),
+        "revisar": ("revisa", "buscar"),
+        "resumen": ("resumen",),
+        "ayuda": ("ayuda", "help", "start", "menu", "menú"),
+    }.items():
+        if any(p in cmd for p in palabras):
+            return clave
+    return "ayuda"
+
+
+def atender(mensajes, estado, ahora):
+    """Procesa los mensajes. Devuelve lo que hay que hacer después de buscar."""
+    pendientes = set()
+    for texto in mensajes:
+        accion = interpretar(texto)
+        print("Comando recibido:", texto, "->", accion)
+        if accion == "pausa":
+            hasta = leer_fecha(texto, ahora.date())
+            if re.search(r"\d", texto) and not hasta:
+                bot.enviar("🤔 No entendí la fecha. Escríbela así: <b>/pausa 30/12</b>")
+                continue
+            estado["pausa"] = hasta.isoformat() if hasta else "indefinida"
+            titulo = (f"En pausa hasta el {fecha_larga(hasta)}" if hasta else "Radar en pausa")
+            img = tarjeta_estado(estado, ahora, "EN PAUSA", "ambar", "Vigilancia detenida", titulo)
+            cuerpo = (f"⏸️ <b>Listo, me pauso hasta el {fecha_larga(hasta)}.</b>\n"
+                      f"Ese día vuelvo a vigilar solito, sin que hagas nada. 😉" if hasta else
+                      "⏸️ <b>Listo, quedo en pausa.</b>\nCuando quieras que vuelva, toca "
+                      "<b>▶️ Reanudar</b> o escribe /inicia.\n\n"
+                      "<i>Tip: con /pausa 30/12 me reactivo solo en esa fecha.</i>")
+            bot.enviar(cuerpo, img, bot.TECLADO)
+        elif accion == "inicia":
+            estado["pausa"] = None
+            img = tarjeta_estado(estado, ahora, "ACTIVO", "verde", "Vigilancia reanudada",
+                                 "Radar activo de nuevo")
+            bot.enviar("▶️ <b>¡De vuelta al trabajo!</b>\nReviso Sistema Maestro cada 15 minutos "
+                       "y te aviso apenas salga una plaza. 🔎", img, bot.TECLADO)
+            pendientes.add("revisar_silencioso")
+        elif accion == "resumen":
+            estado["resumen_diario"] = not estado.get("resumen_diario")
+            bot.enviar(
+                f"🔔 Resumen diario <b>activado</b>: cada día a las {HORA_RESUMEN_DIARIO} a. m. "
+                "te cuento cómo va todo." if estado["resumen_diario"] else
+                "🔕 Resumen diario <b>desactivado</b>. Solo te escribo cuando salga una plaza.",
+                teclado=bot.TECLADO)
+        elif accion in ("estado", "revisar"):
+            pendientes.add(accion)
+        else:
+            bot.enviar(AYUDA, teclado=bot.TECLADO)
+    return pendientes
+
+
+# ============================================================================
+# Alertas
+# ============================================================================
+def avisar_vacante(r, texto, ahora, solo_conteo=False):
+    dep, area = r["nombre_dep"], r["nombre_area"]
+    if solo_conteo:
+        titulo = f"{r['total']} vacante{'s' if r['total'] != 1 else ''} en {dep}"
+        filas = [("Qué hacer", "Entra a Sistema Maestro para ver el detalle"),
+                 ("Detectada", marca_tiempo(ahora))]
+    else:
+        todas = filas_de_vacante(texto)
+        estab = next(((n, v) for n, v in todas if re.search(r"estable|instituc|colegio", n, re.I)), None)
+        titulo = estab[1] if estab else f"Nueva plaza en {dep}"
+        filas = [f for f in todas if f != estab][:4] + [("Detectada", marca_tiempo(ahora))]
+    img = dibujar(insignia="NUEVA PLAZA", color="verde", etiqueta=f"Vacante detectada · {dep}",
+                  titulo=titulo, chips=[(area, "verde"), (dep, "azul")], filas=filas,
+                  pie="Postúlate rápido: las plazas se van en pocas horas")
+    cuerpo = (f"🔔 <b>¡{saludo(ahora)}, profe! Salió una plaza</b> 🎉\n\n"
+              f"📍 <b>{esc(dep)}</b>\n"
+              f"{'🌿' if 'natural' in area.lower() else '📚'} {esc(area)}\n")
+    if not solo_conteo:
+        detalle = "\n".join(f"<b>{esc(n)}:</b> {esc(v)}" for n, v in todas) or esc(texto)
+        cuerpo += f"\n<blockquote expandable>{detalle}</blockquote>\n"
+    cuerpo += "\n⚡ <i>Entra ya, estas plazas vuelan.</i>"
+    bot.enviar(cuerpo, img, BOTON_POSTULAR)
+
+
+def enviar_conteo(resultados, estado, ahora, etiqueta, encabezado):
+    total = sum(r["total"] for r in resultados)
+    titulo = ("Sin vacantes por ahora" if total == 0 else
+              f"{total} vacante{'s' if total != 1 else ''} disponible{'s' if total != 1 else ''}")
+    pausado = bool(estado.get("pausa"))
+    img = tarjeta_estado(
+        estado, ahora, "EN PAUSA" if pausado else "ACTIVO", "ambar" if pausado else "verde",
+        etiqueta, titulo, extra=resumen_conteo(resultados)[:3])
+    cuerpo = f"{encabezado}\n\n📌 Estado: <b>{esc(estado_texto(estado))}</b>\n"
+    cuerpo += ("🔍 No hay vacantes en tus zonas y áreas. Yo sigo pendiente. 👀" if total == 0 else
+               f"🎯 Hay <b>{total}</b> vacante(s) en tus zonas. ¡Revisa ya!")
+    bot.enviar(cuerpo, img, BOTON_POSTULAR if total else bot.TECLADO)
+
+
+# ============================================================================
+# Estado guardado
+# ============================================================================
 def huella(texto):
     return hashlib.sha1(texto.encode("utf-8")).hexdigest()[:16]
-
-
-def enviar_telegram(mensaje):
-    token = os.environ.get("TELEGRAM_TOKEN")
-    chat = os.environ.get("TELEGRAM_CHAT_ID")
-    print("----- MENSAJE -----\n" + mensaje + "\n-------------------")
-    if not token or not chat:
-        print("(Sin TELEGRAM_TOKEN/TELEGRAM_CHAT_ID: no se envía a Telegram)")
-        return
-    for trozo in [mensaje[i:i + 3900] for i in range(0, len(mensaje), 3900)]:
-        datos = urllib.parse.urlencode({
-            "chat_id": chat, "text": trozo,
-            "disable_web_page_preview": "true"}).encode()
-        urllib.request.urlopen(
-            f"https://api.telegram.org/bot{token}/sendMessage", data=datos, timeout=30)
 
 
 def cargar_estado():
@@ -191,6 +445,9 @@ def guardar_estado(estado):
         f.write("\n")
 
 
+# ============================================================================
+# Programa principal
+# ============================================================================
 def main():
     for flujo in (sys.stdout, sys.stderr):
         try:
@@ -198,61 +455,103 @@ def main():
         except AttributeError:
             pass
     ahora = datetime.now(COLOMBIA)
+    hoy = ahora.date()
     estado = cargar_estado()
-    vistas = estado.get("vistas", {})          # huella -> fecha en que se vio
-    nuevas, disponibles, errores = [], 0, []
+    estado.setdefault("vistas", {})
+    estado.setdefault("pausa", None)
+    estado.setdefault("resumen_diario", False)
+    if not bot.ACTIVO:
+        print("(Modo prueba: sin TELEGRAM_TOKEN/TELEGRAM_CHAT_ID no se envía nada)")
 
-    for dep, nombre_dep in DEPARTAMENTOS.items():
-        for area, nombre_area in AREAS.items():
-            etiqueta = f"{nombre_dep} · {nombre_area}"
-            try:
-                total, vacantes = buscar(dep, area)
-            except Exception as e:  # noqa: BLE001
-                errores.append(f"{etiqueta}: {e}")
-                print("ERROR", etiqueta, e, file=sys.stderr)
+    # 1. Presentación de la versión nueva (una sola vez)
+    if estado.get("version") != VERSION:
+        bot.configurar_menu()
+        img = tarjeta_estado(estado, ahora, "BOT ACTIVO", "azul", "Bienvenido, profe",
+                             "Tu radar de plazas está listo",
+                             extra=[("Te aviso", "Solo cuando salga una plaza nueva")])
+        bot.enviar(f"👋 <b>¡{saludo(ahora)}, profe!</b> {emoji_hora(ahora)}\n\n"
+                   "Soy tu radar de vacantes de <b>Sistema Maestro</b>. Vigilo "
+                   f"<b>{esc(zona_texto())}</b> en <b>{esc(area_texto())}</b>.\n\n"
+                   "✅ Solo te escribo cuando sale una plaza nueva.\n"
+                   "🎛️ Abajo tienes el menú con botones.\n\n" + AYUDA.split("\n\n", 1)[1],
+                   img, bot.TECLADO)
+        estado["version"] = VERSION
+
+    # 2. Reactivación automática al llegar la fecha de la pausa
+    p = estado.get("pausa")
+    if p and p != "indefinida" and date.fromisoformat(p) <= hoy:
+        estado["pausa"] = None
+        img = tarjeta_estado(estado, ahora, "ACTIVO", "verde", "Pausa terminada",
+                             "¡Volví! Radar activo")
+        bot.enviar(f"⏰ <b>{saludo(ahora)}, profe.</b> {emoji_hora(ahora)} Hoy terminó la pausa que programaste.\n"
+                   "Ya estoy vigilando Sistema Maestro otra vez. ¡Que salga esa plaza! 🍀",
+                   img, bot.TECLADO)
+
+    # 3. Comandos del usuario
+    try:
+        mensajes, ultimo = bot.mensajes_pendientes()
+    except Exception as e:  # noqa: BLE001
+        print("No se pudieron leer los mensajes:", e, file=sys.stderr)
+        mensajes, ultimo = [], None
+    pendientes = atender(mensajes, estado, ahora)
+    bot.confirmar(ultimo)
+
+    activo = not estado.get("pausa")
+    resumen_toca = (activo and estado.get("resumen_diario")
+                    and ahora.hour >= HORA_RESUMEN_DIARIO
+                    and estado.get("ultimo_resumen") != hoy.isoformat())
+    if not (activo or pendientes):
+        print("Radar en pausa:", estado_texto(estado))
+    else:
+        # 4. Buscar vacantes
+        resultados = revisar_todo()
+        nuevas = []
+        for r in resultados:
+            if r["error"]:
                 continue
-            print(f"{etiqueta}: {total} vacante(s)")
-            disponibles += total
-            if total and not vacantes:
-                # Hay resultados pero no pudimos leer el detalle: avisar igual
-                vacantes = [f"{total} vacante(s) (no se pudo leer el detalle, revisa la página)"]
-            for v in vacantes:
-                h = huella(f"{dep}|{area}|{v}")
-                if h not in vistas:
-                    vistas[h] = ahora.strftime("%Y-%m-%d %H:%M")
-                    nuevas.append((etiqueta, v))
-            time.sleep(2)
+            textos = r["vacantes"] or ([""] if r["total"] else [])
+            for v in textos:
+                clave = v or f"conteo:{r['total']}"
+                h = huella(f"{r['dep']}|{r['area']}|{clave}")
+                if h not in estado["vistas"]:
+                    estado["vistas"][h] = hoy.isoformat()
+                    nuevas.append((r, v))
 
-    if nuevas:
-        lineas = [f"🔔 ¡{len(nuevas)} PLAZA(S) NUEVA(S) EN SISTEMA MAESTRO!", ""]
-        for etiqueta, v in nuevas:
-            lineas += [f"📍 {etiqueta}", f"   {v}", ""]
-        lineas += ["👉 Entra ya: " + URL]
-        enviar_telegram("\n".join(lineas))
+        # 5. Avisar plazas nuevas (con 6+ se agrupan para no llenarte el chat)
+        for r, v in nuevas[:5]:
+            avisar_vacante(r, v, ahora, solo_conteo=not v)
+        if len(nuevas) > 5:
+            resto = "\n".join(f"• <b>{esc(r['nombre_dep'])}</b> · {esc(r['nombre_area'])}: "
+                              f"{esc(v[:120] or 'ver en la página')}" for r, v in nuevas[5:20])
+            bot.enviar(f"➕ <b>Y {len(nuevas) - 5} plaza(s) nueva(s) más:</b>\n\n{resto}",
+                       teclado=BOTON_POSTULAR)
 
-    # Aviso si la página falla en TODAS las búsquedas (máximo uno cada 12 h)
-    total_busquedas = len(DEPARTAMENTOS) * len(AREAS)
-    if len(errores) == total_busquedas:
-        ultimo = estado.get("ultimo_aviso_error", "")
-        if not ultimo or ahora - datetime.fromisoformat(ultimo) > timedelta(hours=12):
-            enviar_telegram("⚠️ No pude revisar Sistema Maestro (la página falló o cambió).\n"
-                            + "\n".join(errores[:3]) + "\nRevísala manualmente: " + URL)
-            estado["ultimo_aviso_error"] = ahora.isoformat()
+        # 6. Respuestas a /estado y /revisar, y resumen diario
+        if "revisar" in pendientes:
+            enviar_conteo(resultados, estado, ahora, "Revisión manual",
+                          f"🔎 <b>Revisión lista</b> — {hora_corta(ahora)}")
+        elif "estado" in pendientes:
+            enviar_conteo(resultados, estado, ahora, "Estado del radar",
+                          "📊 <b>Así va tu radar</b>")
+        elif resumen_toca:
+            enviar_conteo(resultados, estado, ahora, "Resumen diario",
+                          f"{emoji_hora(ahora)} <b>{saludo(ahora)}, profe.</b> Este es tu resumen del día:")
+            estado["ultimo_resumen"] = hoy.isoformat()
 
-    # Resumen diario para que sepas que sigue funcionando
-    hoy = ahora.strftime("%Y-%m-%d")
-    if ahora.hour >= HORA_RESUMEN_DIARIO and estado.get("ultimo_resumen") != hoy:
-        enviar_telegram(
-            f"☀️ Buenos días. Sigo vigilando Sistema Maestro cada 15 min.\n"
-            f"Zonas: {', '.join(DEPARTAMENTOS.values())}\n"
-            f"Áreas: {', '.join(AREAS.values())}\n"
-            f"Vacantes disponibles ahora mismo: {disponibles}"
-            + (f"\n(Hubo {len(errores)} búsqueda(s) con error)" if errores else ""))
-        estado["ultimo_resumen"] = hoy
+        # 7. Aviso si la página falla en TODAS las búsquedas (máx. uno cada 12 h)
+        if resultados and all(r["error"] for r in resultados):
+            ultimo_err = estado.get("ultimo_aviso_error", "")
+            if not ultimo_err or ahora - datetime.fromisoformat(ultimo_err) > timedelta(hours=12):
+                bot.enviar("⚠️ <b>No pude revisar Sistema Maestro.</b>\nLa página falló o cambió. "
+                           f"<i>{esc(resultados[0]['error'])}</i>\nRevísala tú mientras tanto.",
+                           teclado=BOTON_POSTULAR)
+                estado["ultimo_aviso_error"] = ahora.isoformat()
 
-    # Olvidar vacantes vistas hace más de 60 días
-    limite = (ahora - timedelta(days=60)).strftime("%Y-%m-%d")
-    estado["vistas"] = {h: f for h, f in vistas.items() if f >= limite}
+    # 8. Mantenimiento: olvidar vacantes viejas y marcar actividad semanal
+    #    (GitHub apaga los repos sin actividad en 60 días)
+    limite = (hoy - timedelta(days=60)).isoformat()
+    estado["vistas"] = {h: f for h, f in estado["vistas"].items() if f[:10] >= limite}
+    estado["latido"] = ahora.strftime("%G-S%V")
     guardar_estado(estado)
 
 
