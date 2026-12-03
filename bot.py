@@ -16,7 +16,8 @@ TECLADO = {
         [{"text": "🔔 Resumen diario"}, {"text": "❓ Ayuda"}],
     ],
     "resize_keyboard": True,
-    "is_persistent": True,
+    "is_persistent": False,     # se puede esconder: se abre con el icono de teclado
+    "one_time_keyboard": True,  # se esconde solo después de tocar un botón
     "input_field_placeholder": "Escribe /pausa 30/12 o usa los botones",
 }
 

@@ -47,7 +47,7 @@ AREAS = {
 HORA_RESUMEN_DIARIO = 7  # hora de Colombia del resumen diario (si está activado)
 # ----------------------------------------------------------------------------
 
-VERSION = 2
+VERSION = 3
 URL = "https://sistemamaestro.mineducacion.gov.co/SistemaMaestro/busquedaVacantes.xhtml"
 ESTADO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "estado.json")
 COLOMBIA = timezone(timedelta(hours=-5))
@@ -361,21 +361,20 @@ def atender(mensajes, estado, ahora):
                       "⏸️ <b>Listo, quedo en pausa.</b>\nCuando quieras que vuelva, toca "
                       "<b>▶️ Reanudar</b> o escribe /inicia.\n\n"
                       "<i>Tip: con /pausa 30/12 me reactivo solo en esa fecha.</i>")
-            bot.enviar(cuerpo, img, bot.TECLADO)
+            bot.enviar(cuerpo, img)
         elif accion == "inicia":
             estado["pausa"] = None
             img = tarjeta_estado(estado, ahora, "ACTIVO", "verde", "Vigilancia reanudada",
                                  "Radar activo de nuevo")
             bot.enviar("▶️ <b>¡De vuelta al trabajo!</b>\nReviso Sistema Maestro cada 15 minutos "
-                       "y te aviso apenas salga una plaza. 🔎", img, bot.TECLADO)
+                       "y te aviso apenas salga una plaza. 🔎", img)
             pendientes.add("revisar_silencioso")
         elif accion == "resumen":
             estado["resumen_diario"] = not estado.get("resumen_diario")
             bot.enviar(
                 f"🔔 Resumen diario <b>activado</b>: cada día a las {HORA_RESUMEN_DIARIO} a. m. "
                 "te cuento cómo va todo." if estado["resumen_diario"] else
-                "🔕 Resumen diario <b>desactivado</b>. Solo te escribo cuando salga una plaza.",
-                teclado=bot.TECLADO)
+                "🔕 Resumen diario <b>desactivado</b>. Solo te escribo cuando salga una plaza.")
         elif accion in ("estado", "revisar"):
             pendientes.add(accion)
         else:
@@ -421,7 +420,7 @@ def enviar_conteo(resultados, estado, ahora, etiqueta, encabezado):
     cuerpo = f"{encabezado}\n\n📌 Estado: <b>{esc(estado_texto(estado))}</b>\n"
     cuerpo += ("🔍 No hay vacantes en tus zonas y áreas. Yo sigo pendiente. 👀" if total == 0 else
                f"🎯 Hay <b>{total}</b> vacante(s) en tus zonas. ¡Revisa ya!")
-    bot.enviar(cuerpo, img, BOTON_POSTULAR if total else bot.TECLADO)
+    bot.enviar(cuerpo, img, BOTON_POSTULAR if total else None)
 
 
 # ============================================================================
@@ -464,7 +463,14 @@ def main():
         print("(Modo prueba: sin TELEGRAM_TOKEN/TELEGRAM_CHAT_ID no se envía nada)")
 
     # 1. Presentación de la versión nueva (una sola vez)
-    if estado.get("version") != VERSION:
+    if estado.get("version") == 2:
+        bot.enviar("✨ <b>Listo, escondí los botones.</b>\n\n"
+                   "Ya no quedan fijos abajo. Cuando los necesites, toca el ícono de "
+                   "<b>teclado ⌘</b> que aparece en la caja de texto, o usa el botón azul "
+                   "<b>Menú</b> para ver los comandos. Después de tocar un botón se esconden solos. 😉",
+                   teclado=bot.TECLADO)
+        estado["version"] = VERSION
+    elif estado.get("version") != VERSION:
         bot.configurar_menu()
         img = tarjeta_estado(estado, ahora, "BOT ACTIVO", "azul", "Bienvenido, profe",
                              "Tu radar de plazas está listo",
@@ -484,8 +490,7 @@ def main():
         img = tarjeta_estado(estado, ahora, "ACTIVO", "verde", "Pausa terminada",
                              "¡Volví! Radar activo")
         bot.enviar(f"⏰ <b>{saludo(ahora)}, profe.</b> {emoji_hora(ahora)} Hoy terminó la pausa que programaste.\n"
-                   "Ya estoy vigilando Sistema Maestro otra vez. ¡Que salga esa plaza! 🍀",
-                   img, bot.TECLADO)
+                   "Ya estoy vigilando Sistema Maestro otra vez. ¡Que salga esa plaza! 🍀", img)
 
     # 3. Comandos del usuario
     try:
